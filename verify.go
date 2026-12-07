@@ -317,10 +317,62 @@ func getSignatureAlgorithm(digestEncryption, digest pkix.AlgorithmIdentifier) (x
 			return -1, fmt.Errorf("pkcs7: unsupported digest %q for encryption algorithm %q",
 				digest.Algorithm.String(), digestEncryption.Algorithm.String())
 		}
+	case digestEncryption.Algorithm.Equal(OIDEncryptionAlgorithmRSASSAPSS):
+		return getPSSSignatureAlgorithm(digestEncryption, digest)
 	default:
 		return -1, fmt.Errorf("pkcs7: unsupported algorithm %q",
 			digestEncryption.Algorithm.String())
 	}
+}
+
+// pssParameters is the RSASSA-PSS-params structure from RFC 4055.
+type pssParameters struct {
+	Hash         pkix.AlgorithmIdentifier `asn1:"explicit,tag:0"`
+	MGF          pkix.AlgorithmIdentifier `asn1:"explicit,tag:1"`
+	SaltLength   int                      `asn1:"explicit,tag:2"`
+	TrailerField int                      `asn1:"optional,explicit,tag:3,default:1"`
+}
+
+// getPSSSignatureAlgorithm returns the RSASSA-PSS signature algorithm for the signer's parameters. crypto/x509 only
+// verifies PSS signatures that use MGF1 with the same hash as the digest and a salt as long as the hash, so any other
+// parameters are rejected rather than verified with the wrong ones.
+func getPSSSignatureAlgorithm(digestEncryption, digest pkix.AlgorithmIdentifier) (x509.SignatureAlgorithm, error) {
+	var params pssParameters
+	if rest, err := asn1.Unmarshal(digestEncryption.Parameters.FullBytes, &params); err != nil {
+		return -1, fmt.Errorf("pkcs7: invalid RSASSA-PSS parameters: %v", err)
+	} else if len(rest) != 0 {
+		return -1, errors.New("pkcs7: trailing data after RSASSA-PSS parameters")
+	}
+
+	var mgfHash pkix.AlgorithmIdentifier
+	if !params.MGF.Algorithm.Equal(OIDMaskGenerationFunctionMGF1) {
+		return -1, fmt.Errorf("pkcs7: unsupported RSASSA-PSS mask generation function %q", params.MGF.Algorithm.String())
+	}
+	if _, err := asn1.Unmarshal(params.MGF.Parameters.FullBytes, &mgfHash); err != nil {
+		return -1, fmt.Errorf("pkcs7: invalid RSASSA-PSS mask generation function parameters: %v", err)
+	}
+
+	if !params.Hash.Algorithm.Equal(digest.Algorithm) || !mgfHash.Algorithm.Equal(digest.Algorithm) || params.TrailerField != 1 {
+		return -1, fmt.Errorf("pkcs7: unsupported RSASSA-PSS parameters for digest %q", digest.Algorithm.String())
+	}
+
+	var sigalg x509.SignatureAlgorithm
+	var hashSize int
+	switch {
+	case digest.Algorithm.Equal(OIDDigestAlgorithmSHA256):
+		sigalg, hashSize = x509.SHA256WithRSAPSS, 32
+	case digest.Algorithm.Equal(OIDDigestAlgorithmSHA384):
+		sigalg, hashSize = x509.SHA384WithRSAPSS, 48
+	case digest.Algorithm.Equal(OIDDigestAlgorithmSHA512):
+		sigalg, hashSize = x509.SHA512WithRSAPSS, 64
+	default:
+		return -1, fmt.Errorf("pkcs7: unsupported digest %q for encryption algorithm %q",
+			digest.Algorithm.String(), digestEncryption.Algorithm.String())
+	}
+	if params.SaltLength != hashSize {
+		return -1, fmt.Errorf("pkcs7: unsupported RSASSA-PSS salt length %d for digest %q", params.SaltLength, digest.Algorithm.String())
+	}
+	return sigalg, nil
 }
 
 func getCertFromCertsByIssuerAndSerial(certs []*x509.Certificate, ias issuerAndSerial) *x509.Certificate {
